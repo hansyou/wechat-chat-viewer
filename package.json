@@ -1,0 +1,12 @@
+{
+  "name": "wechat-chat-viewer",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm -r --parallel dev",
+    "build": "pnpm --filter web build && pnpm --filter server build",
+    "start": "pnpm --filter server start"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

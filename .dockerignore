@@ -1,0 +1,8 @@
+node_modules
+**/node_modules
+data
+web/dist
+server/dist
+.git
+.mimocode
+*.log

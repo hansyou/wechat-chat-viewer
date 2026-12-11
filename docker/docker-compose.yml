@@ -1,0 +1,9 @@
+services:
+    images:
+        image: hansyou/wechat-chat-viewer:latest
+        network_mode: host
+        # ports:
+        #   - "9610:9610"
+        volumes:
+            - ./data:/app/data
+        restart: unless-stopped

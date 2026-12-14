@@ -19,9 +19,17 @@ export async function fetchConversations(): Promise<ConversationSummary[]> {
   return data.conversations;
 }
 
-export async function fetchMessages(id: string): Promise<ChatData> {
+/** 拉取消息：默认 recent 窗口（最近 1 万条，不足则全量）；full=true 拉全量 */
+export async function fetchMessages(id: string, full = false): Promise<ChatData> {
   return json<ChatData>(
-    await fetch(`/api/conversations/${encodeURIComponent(id)}/messages`)
+    await fetch(`/api/conversations/${encodeURIComponent(id)}/messages${full ? "?full=1" : ""}`)
+  );
+}
+
+/** 手动重新生成摘要缓存（summary + recent），返回新摘要 */
+export async function regenerateSummary(id: string): Promise<ConversationSummary> {
+  return json<ConversationSummary>(
+    await fetch(`/api/conversations/${encodeURIComponent(id)}/regenerate-summary`, { method: "POST" })
   );
 }
 

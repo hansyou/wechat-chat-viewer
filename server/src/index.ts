@@ -1,4 +1,5 @@
 import Fastify from "fastify";
+import compress from "@fastify/compress";
 import multipart from "@fastify/multipart";
 import fastifyStatic from "@fastify/static";
 import { existsSync, readFileSync } from "node:fs";
@@ -24,6 +25,14 @@ async function main() {
     }
     req.log.error(err);
     reply.code(500).send({ error: "服务器内部错误" });
+  });
+
+  // gzip：只压 JSON API 响应（语音 Range、静态资源不动）
+  await app.register(compress, {
+    global: true,
+    encodings: ["gzip", "deflate"],
+    threshold: 1024,
+    customTypes: (contentType) => contentType.includes("application/json"),
   });
 
   await app.register(multipart, {

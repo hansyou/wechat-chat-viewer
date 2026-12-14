@@ -208,6 +208,31 @@ body {
   cursor: pointer;
 }
 .msg-anchor { display: contents; }
+.load-full-btn {
+  appearance: none;
+  border: none;
+  background: #07c160;
+  color: #fff;
+  font-size: 12px;
+  padding: 3px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.load-full-btn:hover { background: #06ad56; }
+.conv-refresh {
+  flex-shrink: 0;
+  align-self: center;
+  appearance: none;
+  border: 1px solid var(--wx-border);
+  background: #fff;
+  color: #576b95;
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.conv-refresh:hover:not(:disabled) { background: #f2f7fd; border-color: #576b95; }
+.conv-refresh:disabled { opacity: 0.5; cursor: default; }
 .msg-flash {
   animation: msg-flash 1.6s ease-out;
   border-radius: 6px;
@@ -632,10 +657,17 @@ body {
   /* 微信式顶栏：左返回、居中标题 */
   .back-btn { display: inline-flex; }
   .topbar .brand { display: none; }
-  .topbar .meta { display: none; }
+  /* 功能与桌面端一致：只隐藏统计文本，保留日期定位框 */
+  .topbar .meta-text { display: none; }
+  .topbar .meta { gap: 0; }
   .topbar {
-    grid-template-columns: 48px minmax(0, 1fr) 48px;
+    grid-template-columns: 48px minmax(0, 1fr) auto;
     padding: 8px 8px;
+  }
+  .jump-date {
+    width: 108px;
+    font-size: 11px;
+    padding: 4px 3px;
   }
   .topbar .title {
     font-size: 17px;

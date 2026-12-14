@@ -11,7 +11,15 @@ const JUMP_CONTEXT = 100;
 const props = defineProps<{
   convId: string;
   messages: ChatMessage[];
+  /** 全量消息条数 */
+  total: number;
+  /** messages[0] 在全量中的下标（截断时 > 0） */
+  baseOffset: number;
+  /** 是否只含最近窗口（需"加载全部记录"） */
+  truncated: boolean;
 }>();
+
+const emit = defineEmits<{ "load-full": [] }>();
 
 interface Row {
   kind: "day" | "msg";
@@ -66,11 +74,22 @@ function reset() {
   rows.value = buildRows(start.value, end.value);
 }
 
+/** 换入新消息后由父组件压住"自动回到底部"（全量加载后保持位置/跳转用） */
+const holdAutoScroll = ref(false);
+
+function holdScroll() {
+  holdAutoScroll.value = true;
+}
+
 watch(
   () => props.messages,
   async () => {
     reset();
     await nextTick();
+    if (holdAutoScroll.value) {
+      holdAutoScroll.value = false;
+      return;
+    }
     scrollToBottom();
   },
   { immediate: true }
@@ -110,10 +129,11 @@ function onScroll() {
 }
 
 /**
- * 跳到第 index 条消息（0-based）：窗口切到目标附近、滚动到位、短暂高亮。
- * 供日期定位、搜索定位复用。
+ * 跳到第 index 条消息（0-based，相对当前 messages）：窗口切到目标附近、滚动到位、短暂高亮。
+ * 供日期定位、搜索定位、全量加载后保持位置复用。
  */
 async function jumpTo(index: number) {
+  await nextTick(); // 父组件换入新 messages 时，确保 props 已更新
   const n = props.messages.length;
   if (!n) return;
   const target = Math.min(Math.max(index, 0), n - 1);
@@ -131,7 +151,18 @@ async function jumpTo(index: number) {
   }
 }
 
-defineExpose({ jumpTo });
+/** 当前渲染窗口顶部的消息下标（局部，相对 messages） */
+function getTopIndex(): number {
+  return start.value;
+}
+
+/** 回到最新（底部） */
+function scrollToLatest() {
+  reset();
+  void nextTick(() => scrollToBottom());
+}
+
+defineExpose({ jumpTo, holdScroll, getTopIndex, scrollToLatest });
 
 /** 合并转发展开/收起（委托 v-html 内的按钮） */
 function onClick(e: MouseEvent) {
@@ -147,8 +178,14 @@ function onClick(e: MouseEvent) {
 <template>
   <div ref="scroller" class="chat" @scroll="onScroll" @click="onClick">
     <div class="loading-more">
-      {{ start > 0 ? "↑ 上滑加载更早 · " : "" }}第 {{ start + 1 }}–{{ end }} 条 / 共
-      {{ messages.length }} 条{{ end < messages.length ? " · 下滑加载更晚 ↓" : "" }}
+      <template v-if="truncated">
+        已显示最近 {{ messages.length }} 条 / 共 {{ total }} 条 ·
+        <button class="load-full-btn" @click="emit('load-full')">加载全部记录</button>
+      </template>
+      <template v-else>
+        {{ start > 0 ? "↑ 上滑加载更早 · " : "" }}第 {{ start + 1 }}–{{ end }} 条 / 共
+        {{ messages.length }} 条{{ end < messages.length ? " · 下滑加载更晚 ↓" : "" }}
+      </template>
     </div>
     <template v-for="row in rows" :key="row.key">
       <div v-if="row.kind === 'day'" class="day-sep">

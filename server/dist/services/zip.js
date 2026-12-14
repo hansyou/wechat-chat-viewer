@@ -2,17 +2,9 @@ import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, basename } from "node:path";
 import { spawn } from "node:child_process";
-import { ZIP_MAX_BYTES, HttpError, badRequest, dataDir, zipsDir } from "../lib/paths.js";
-import { invalidateJsonCache } from "./scanner.js";
-async function exists(p) {
-    try {
-        await fs.access(p);
-        return true;
-    }
-    catch {
-        return false;
-    }
-}
+import { ZIP_MAX_BYTES, HttpError, badRequest, dataDir, zipsDir, cleanSegment, toSlug, } from "../lib/paths.js";
+import { exists } from "../lib/fsutil.js";
+import { readMetaHead, invalidateJsonCache } from "../lib/chatfile.js";
 function run(cmd, args) {
     return new Promise((resolve, reject) => {
         const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -79,34 +71,6 @@ async function findJson(dir, depth) {
     }
     return null;
 }
-/** 读取 聊天记录.json 的 metadata.chat（会话名，作为会话目录名） */
-async function readChatName(jsonPath) {
-    const raw = await fs.readFile(jsonPath, "utf-8");
-    const parsed = JSON.parse(raw);
-    return String(parsed?.metadata?.chat ?? "").trim();
-}
-/** 目录名安全化：去分隔符/控制字符/首尾点空格，限长（目录名有字节上限） */
-function cleanSegment(name) {
-    let base = name
-        .replace(/[\\/\0]/g, "_")
-        .replace(/[\u0000-\u001f\u007f]/g, "")
-        .replace(/^\.+/, "")
-        .replace(/[\s.]+$/, "")
-        .trim();
-    // 导出 zip 的通用文件名不作为会话名
-    if (!base || base === "聊天记录")
-        return "";
-    return base.slice(0, 80);
-}
-/**
- * 会话目录名 = metadata.chat（不含时间段后缀，如 农业农村部中国农村网西南运营中心）。
- * chat 缺失时退化用上传文件名（导出 zip 都叫 聊天记录.zip，视为无名），再退化用 upload_<时间戳>。
- */
-function toSlug(chatName, fileName) {
-    return (cleanSegment(chatName) ||
-        cleanSegment(basename(fileName).replace(/\.zip$/i, "")) ||
-        `upload_${Date.now()}`);
-}
 /** 写入归档 zip：<base>.zip、<base>_2.zip、<base>_3.zip…（重名加序号，永不覆盖） */
 async function writeNumbered(dir, base, data) {
     await fs.mkdir(dir, { recursive: true });
@@ -149,7 +113,11 @@ export async function saveAndExtractUpload(fileName, data) {
             throw badRequest(`解压失败：${res.stderr.trim() || `unzip 退出码 ${res.code}`}`);
         }
         const srcRoot = await locateRoot(unpacked);
-        const slug = toSlug(await readChatName(join(srcRoot, "聊天记录.json")), fileName);
+        const srcJson = join(srcRoot, "聊天记录.json");
+        // 会话名从 metadata.chat 取（头部读取，不全量 parse）
+        const chatName = String((await readMetaHead(srcJson)).chat ?? "").trim();
+        invalidateJsonCache(srcJson); // 兜底解析可能缓存了临时文件，及时丢弃
+        const slug = toSlug(chatName, fileName);
         archivedAt = await writeNumbered(join(zipsDir, slug), "聊天记录", data);
         const convDir = join(dataDir, slug);
         if (await exists(convDir)) {

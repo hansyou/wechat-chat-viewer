@@ -4,10 +4,12 @@ import type { ConversationSummary } from "../types";
 defineProps<{
   conversations: ConversationSummary[];
   activeId: string | null;
+  busy?: boolean;
 }>();
 
 const emit = defineEmits<{
   select: [id: string];
+  "refresh-summary": [id: string];
 }>();
 
 function statusBadge(c: ConversationSummary): string {
@@ -51,6 +53,14 @@ function shortTime(c: ConversationSummary): string {
           </span>
         </div>
       </div>
+      <button
+        class="conv-refresh"
+        title="重新生成摘要缓存（summary + recent）"
+        :disabled="busy"
+        @click.stop="emit('refresh-summary', c.id)"
+      >
+        刷新摘要
+      </button>
     </div>
     <div v-if="!conversations.length" class="conv-empty">暂无会话，请上传或放入聊天记录</div>
   </div>

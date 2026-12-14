@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** 从本文件所在目录向上找 pnpm-workspace.yaml，定位项目根 */
@@ -35,6 +35,31 @@ export function isSafeSegment(seg: string): boolean {
   if (!SAFE_SEGMENT.test(seg)) return false;
   if (seg.includes("..")) return false;
   return true;
+}
+
+/** 目录名安全化：去分隔符/控制字符/首尾点空格，限长（目录名有字节上限） */
+export function cleanSegment(name: string): string {
+  let base = name
+    .replace(/[\\/\0]/g, "_")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/^\.+/, "")
+    .replace(/[\s.]+$/, "")
+    .trim();
+  // 导出 zip 的通用文件名不作为会话名
+  if (!base || base === "聊天记录") return "";
+  return base.slice(0, 80);
+}
+
+/**
+ * 会话目录名 = metadata.chat（不含时间段后缀，如 农业农村部中国农村网西南运营中心）。
+ * chat 缺失时退化用上传文件名（导出 zip 都叫 聊天记录.zip，视为无名），再退化用 upload_<时间戳>。
+ */
+export function toSlug(chatName: string, fileName: string): string {
+  return (
+    cleanSegment(chatName) ||
+    cleanSegment(basename(fileName).replace(/\.zip$/i, "")) ||
+    `upload_${Date.now()}`
+  );
 }
 
 /** 解析会话目录，必须落在 dataDir 内 */

@@ -3,16 +3,17 @@ import {
   resolveConversationDir,
   resolveInConversation,
   HttpError,
+  ZIP_MAX_BYTES,
 } from "../lib/paths.js";
+import { exists } from "../lib/fsutil.js";
 import {
   listConversations,
-  loadConversation,
+  loadMessages,
+  regenerateSummaries,
   summarizeConversation,
 } from "../services/scanner.js";
-import { saveAndExtractUpload } from "../services/zip.js";import { promises as fs } from "node:fs";
+import { saveAndExtractUpload } from "../services/zip.js";
 import { join } from "node:path";
-
-const UPLOAD_LIMIT = 200 * 1024 * 1024;
 
 function tooLarge(): HttpError {
   return new HttpError(413, "ZIP 超过 200MB，程序不解压；请在服务器上手动解压并按规范放好");
@@ -32,15 +33,28 @@ export async function conversationRoutes(app: FastifyInstance) {
     return await summarizeConversation(id, convDir);
   });
 
-  // 完整消息（文字全量）
+  // 完整消息（默认 recent 窗口；?full=1 全量，用户确认后使用）
   app.get("/api/conversations/:id/messages", async (req) => {
     const { id } = req.params as { id: string };
+    const { full } = req.query as { full?: string };
     const convDir = resolveConversationDir(id);
     try {
-      return await loadConversation(id, convDir);
+      return await loadMessages(convDir, full === "1");
     } catch (err: any) {
       if (err instanceof HttpError) throw err;
       throw new HttpError(404, err?.message || "读取聊天记录失败");
+    }
+  });
+
+  // 手动重新生成摘要缓存（summary + recent）
+  app.post("/api/conversations/:id/regenerate-summary", async (req) => {
+    const { id } = req.params as { id: string };
+    const convDir = resolveConversationDir(id);
+    try {
+      return await regenerateSummaries(id, convDir);
+    } catch (err: any) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(400, err?.message || "重新生成摘要失败");
     }
   });
 
@@ -51,7 +65,7 @@ export async function conversationRoutes(app: FastifyInstance) {
     }
     let file;
     try {
-      file = await req.file({ limits: { fileSize: UPLOAD_LIMIT } });
+      file = await req.file({ limits: { fileSize: ZIP_MAX_BYTES } });
     } catch (err: any) {
       if (err?.code === "FST_REQ_FILE_TOO_LARGE") throw tooLarge();
       throw err;
@@ -74,9 +88,7 @@ export async function conversationRoutes(app: FastifyInstance) {
   app.get("/api/conversations/:id/voice/:file", async (req, reply) => {
     const { id, file } = req.params as { id: string; file: string };
     const abs = resolveInConversation(id, join("聊天记录", "voice", file));
-    try {
-      await fs.access(abs);
-    } catch {
+    if (!(await exists(abs))) {
       throw new HttpError(404, "语音文件不存在");
     }
     // 相对 dataDir 的路径，交给 @fastify/static（root=dataDir）

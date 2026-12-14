@@ -1,56 +1,16 @@
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { dataDir } from "../lib/paths.js";
-/** 大 JSON 解析缓存（按路径+mtime 失效），避免列表/详情重复读盘 */
-const jsonCache = new Map();
-const JSON_CACHE_MAX = 4;
-async function readChatJson(jsonPath) {
-    const stat = await fs.stat(jsonPath);
-    const hit = jsonCache.get(jsonPath);
-    if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
-        return hit.data;
-    }
-    const raw = await fs.readFile(jsonPath, "utf-8");
-    const parsed = JSON.parse(raw);
-    const data = {
-        metadata: parsed?.metadata ?? {},
-        messages: Array.isArray(parsed?.messages)
-            ? parsed.messages
-            : Array.isArray(parsed)
-                ? parsed
-                : null,
-    };
-    if (!Array.isArray(data.messages)) {
-        throw new Error("JSON 缺少 messages 数组");
-    }
-    if (jsonCache.size >= JSON_CACHE_MAX) {
-        const oldest = jsonCache.keys().next().value;
-        if (oldest)
-            jsonCache.delete(oldest);
-    }
-    jsonCache.set(jsonPath, { mtimeMs: stat.mtimeMs, size: stat.size, data });
-    return data;
-}
-export function invalidateJsonCache(path) {
-    if (path)
-        jsonCache.delete(path);
-    else
-        jsonCache.clear();
-}
+import { exists } from "../lib/fsutil.js";
+import { readChatJson, readSummary, writeSummary, buildRecent, writeRecent, getRecent, invalidateJsonCache, summaryPathFor, recentPathFor, } from "../lib/chatfile.js";
 /** 定位会话的聊天记录 JSON：标准 聊天记录/聊天记录.json 或扁平 聊天记录.json */
 export async function findChatJson(convDir) {
     const nested = join(convDir, "聊天记录", "聊天记录.json");
-    try {
-        await fs.access(nested);
+    if (await exists(nested))
         return nested;
-    }
-    catch { /* fallthrough */ }
     const flat = join(convDir, "聊天记录.json");
-    try {
-        await fs.access(flat);
+    if (await exists(flat))
         return flat;
-    }
-    catch { /* fallthrough */ }
     return null;
 }
 export async function loadConversation(id, convDir) {
@@ -58,6 +18,41 @@ export async function loadConversation(id, convDir) {
     if (!jsonPath)
         throw new Error("缺少 聊天记录/聊天记录.json");
     return readChatJson(jsonPath);
+}
+/**
+ * 手动重新生成摘要缓存（summary + recent）：
+ * 忽略现有缓存、丢弃解析缓存重读磁盘，重建两个 sidecar。
+ */
+export async function regenerateSummaries(id, convDir) {
+    const jsonPath = await findChatJson(convDir);
+    if (!jsonPath)
+        throw new Error("缺少 聊天记录/聊天记录.json");
+    invalidateJsonCache(jsonPath);
+    await fs.rm(summaryPathFor(jsonPath), { force: true }).catch(() => { });
+    await fs.rm(recentPathFor(jsonPath), { force: true }).catch(() => { });
+    // summarizeConversation 的慢路径会重建 summary 与 recent
+    return summarizeConversation(id, convDir);
+}
+/**
+ * 消息载荷：默认返回 recent（最近 RECENT_WINDOW 条，不足则全量）；
+ * full=true 返回全量（用户确认后的"加载全部记录"）。
+ */
+export async function loadMessages(convDir, full) {
+    const jsonPath = await findChatJson(convDir);
+    if (!jsonPath)
+        throw new Error("缺少 聊天记录/聊天记录.json");
+    if (!full)
+        return getRecent(jsonPath);
+    const stat = await fs.stat(jsonPath);
+    const data = await readChatJson(jsonPath);
+    return {
+        metadata: data.metadata,
+        total: data.messages.length,
+        baseOffset: 0,
+        truncated: false,
+        source: { mtimeMs: stat.mtimeMs, size: stat.size },
+        messages: data.messages,
+    };
 }
 /** 扫描数据目录，返回会话摘要列表（单会话异常不影响其他会话） */
 export async function listConversations() {
@@ -105,28 +100,48 @@ export async function summarizeConversation(id, convDir) {
                 errorReason: "缺少 聊天记录/聊天记录.json，请确认已解压 ZIP 或按规范放置文件",
             };
         }
+        // 快路径：摘要 sidecar 命中（几百字节读取，免全量 parse）
+        const stat = await fs.stat(jsonPath);
+        const summary = await readSummary(jsonPath, stat);
+        if (summary) {
+            return {
+                ...base,
+                name: summary.name || id,
+                chatType: summary.chatType,
+                messageCount: summary.messageCount,
+                startTime: summary.startTime,
+                endTime: summary.endTime,
+                voiceCount: summary.voiceCount,
+                status: summary.messageCount === 0 ? "empty" : "ok",
+            };
+        }
+        // 慢路径：全量解析一次并落 sidecar（下次列表走快路径）
         const data = await readChatJson(jsonPath);
         const meta = data.metadata || {};
         const msgs = data.messages;
         const name = meta.chat || id;
         const voiceCount = msgs.filter((m) => m?.type === "语音" && m?.voice_status === "exported" && m?.voice_file).length;
-        if (msgs.length === 0) {
-            return {
-                ...base,
-                name,
-                chatType: String(meta.chat_type || ""),
-                status: "empty",
-            };
-        }
-        return {
-            id,
+        const fresh = {
             name,
             chatType: String(meta.chat_type || ""),
             messageCount: meta.message_count || msgs.length,
             startTime: String(msgs[0]?.time || ""),
             endTime: String(msgs[msgs.length - 1]?.time || ""),
             voiceCount,
-            status: "ok",
+            source: { mtimeMs: stat.mtimeMs, size: stat.size },
+        };
+        await writeSummary(jsonPath, fresh);
+        // 同一次解析顺手预生成 recent（大消息会话首开免二次全量解析）
+        await writeRecent(jsonPath, buildRecent(data, stat));
+        return {
+            ...base,
+            name: fresh.name,
+            chatType: fresh.chatType,
+            messageCount: fresh.messageCount,
+            startTime: fresh.startTime,
+            endTime: fresh.endTime,
+            voiceCount: fresh.voiceCount,
+            status: fresh.messageCount === 0 ? "empty" : "ok",
         };
     }
     catch (err) {

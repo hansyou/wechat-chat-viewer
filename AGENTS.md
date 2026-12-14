@@ -26,8 +26,10 @@ data/
 ├── records/
 │   └── <聊天名>/           # 即会话 slug，取 metadata.chat（不含时间段后缀）
 │       └── 聊天记录/
-│           ├── 聊天记录.json   # { metadata, messages }
-│           └── voice/*.wav     # 语音文件（懒加载）
+│           ├── 聊天记录.json        # { metadata, messages }
+│           ├── 聊天记录.summary.json # 应用生成的摘要缓存（可删除，自动重建；源 json 变更自动失效）
+│           ├── 聊天记录.recent.json  # 应用生成的 recent 窗口缓存（最近 1 万条，同上可删重建）
+│           └── voice/*.wav          # 语音文件（懒加载）
 ├── zips/                   # 上传的 zip 归档，与聊天记录分开
 │   ├── <聊天名>/
 │   │   └── 聊天记录[N].zip     # 重名加序号 _2/_3，永不覆盖
@@ -74,10 +76,12 @@ wechat-chat-viewer/
 │       │   ├── conversations.ts   # 列表 / 消息 / 上传
 │       │   └── voice.ts           # 语音静态路由（支持 Range）
 │       ├── services/
-│       │   ├── scanner.ts    # 扫描 data/records，判定会话状态
+│       │   ├── scanner.ts    # 扫描 data/records，判定会话状态（摘要 sidecar 快路径）
 │       │   └── zip.ts        # 上传 zip 归档到 data/zips/ 并解压：系统 unzip、200MB 限制、Zip Slip 校验
 │       └── lib/
-│           └── paths.ts      # 路径安全：目录穿越校验、slug 编解码
+│           ├── chatfile.ts   # 聊天记录 JSON 读取层（共用）：readMetaHead 头部读元数据、readChatJson 带缓存全量解析、摘要 sidecar 读写
+│           ├── fsutil.ts     # exists 等文件工具
+│           └── paths.ts      # 路径安全 + slug 工具（cleanSegment/toSlug）+ ZIP_MAX_BYTES
 │
 ├── web/                      # Vue 3.5 + Vite 前端（:9611）
 │   ├── package.json
@@ -107,9 +111,10 @@ wechat-chat-viewer/
 ## 架构约定
 
 - **后端**（`server/`）
-  - `GET /api/conversations` — 扫描 `data/records/` 列出会话摘要（名称、类型、消息数、时间范围、状态）
-  - `GET /api/conversations/:id/messages` — 返回该会话完整 JSON（文字全量，约 7MB 可接受）
-  - `POST /api/conversations/upload` — 上传：接收聊天记录 zip（multipart），大小上限 200MB，超限拒绝。流程：解压到临时目录并定位 `聊天记录.json` 所在根 → 会话目录名 = `metadata.chat`（清洗为安全目录名、限 80 字符；缺失时退化用文件名，再退化 `upload_<ts>`；`聊天记录` 这类通用名视为缺失）→ zip 归档 `data/zips/<会话名>/聊天记录[N].zip`（重名加序号，永不覆盖）→ 导入 `data/records/<会话名>/聊天记录/`。同名会话已存在则 409 拒绝导入（zip 仍归档留底）；解压失败清理残缺目录、zip 归档 `data/zips/_failed/`。超限文件的处理方式：用户手动解压放好，程序只读取
+  - `GET /api/conversations` — 扫描 `data/records/` 列出会话摘要（名称、类型、消息数、时间范围、状态）。优先读摘要 sidecar `聊天记录.summary.json`（几百字节，免全量 parse）；缺失/过期（源 json 的 mtime/size 变化）时全量解析一次并回写。列表实测从 1.3s（缓存抖动）降到 <10ms
+  - `GET /api/conversations/:id/messages` — 默认返回 **recent 窗口**（`聊天记录.recent.json`：最近 `RECENT_WINDOW` = 10000 条，不足则整份复制；响应含 `total/baseOffset/truncated`）；`?full=1` 返回全量（前端用户确认后使用）。recent 惰性生成 + 源 mtime 失效 + 列表扫描时顺手预生成；>16MB 的 JSON 不入解析缓存（解析对象可达 3~5 倍，防 OOM）。gzip 响应（`@fastify/compress`，`customTypes` 限定只压 JSON，语音 Range/静态资源不压缩）
+  - `POST /api/conversations/upload` — 上传：接收聊天记录 zip（multipart），大小上限 200MB，超限拒绝。流程：解压到临时目录并定位 `聊天记录.json` 所在根 → 会话目录名 = `metadata.chat`（头部 64KB 读取，不全量 parse；清洗为安全目录名、限 80 字符；缺失时退化用文件名，再退化 `upload_<ts>`；`聊天记录` 这类通用名视为缺失）→ zip 归档 `data/zips/<会话名>/聊天记录[N].zip`（重名加序号，永不覆盖）→ 导入 `data/records/<会话名>/聊天记录/`。同名会话已存在则 409 拒绝导入（zip 仍归档留底）；解压失败清理残缺目录、zip 归档 `data/zips/_failed/`。超限文件的处理方式：用户手动解压放好，程序只读取
+  - `POST /api/conversations/:id/regenerate-summary` — 手动重建摘要缓存（summary + recent）：丢弃解析缓存重读磁盘、删除两个 sidecar 后按慢路径重建，返回新摘要。供会话列表「刷新摘要」按钮使用（缓存损坏、手工替换源文件后自愈）
   - 语音：`GET /api/conversations/:id/voice/:file` 或等价静态路由，支持 Range（音频进度条依赖）
   - 路径安全：`:id`、`:file` 必须防目录穿越（resolve 后校验前缀在数据目录内）
   - zip 解压安全：先 `unzip -Z1` 枚举条目校验（拒绝 `..`/绝对路径）再解压；限制解压总大小、不跟随符号链接。解压用系统 `unzip` 命令（extract-zip 在部分 zip 上会挂起），运行环境需预装
@@ -118,7 +123,9 @@ wechat-chat-viewer/
   - 桌面：左侧微信风会话列表 + 右侧消息区；移动端（≤640px）为两级页面——首页全屏会话列表，点进对话，顶栏返回（`inChat` 状态 + 媒体查询切换）
   - 切换对话重新拉取消息
   - 文字一次性加载；分批渲染（200 条/批）：默认只渲染最新一批并定位到底部，向上滚动加载更早消息（追加时保持滚动位置）
-  - 日期定位：顶栏统计数据右侧原生 `input[type=date]`（min/max 为首末消息日期）→ `findFirstByDate`（`time` 前 10 位字符串二分）→ `MessageList.jumpTo(index)`：渲染窗口切到 `[index-100, index+100]`、`scrollIntoView` 并高亮 1.6s。`jumpTo` 是日期/搜索定位的公共能力；移动端（≤640px）顶栏 meta 整体隐藏，日期定位暂不提供
+  - 大会话 recent 窗口：消息超 1 万条时默认只加载最近 1 万条，顶部横幅显示「已显示最近 N 条 / 共 M 条 · 加载全部记录」；确认弹窗标注估算体积（约 400B/条）与移动端卡顿提醒；全量加载后保持原位置。日期定位早于已加载窗口时走同一确认流。移动端/桌面端一致
+  - 会话列表每项「刷新摘要」按钮：手动重建该会话 summary + recent（缓存损坏/手工替换源文件后自愈）；执行中禁用按钮，完成后刷新列表，若为当前打开的会话则重新拉取消息。移动端/桌面端一致
+  - 日期定位：顶栏统计数据右侧原生 `input[type=date]`（min/max 为首末消息日期）→ `findFirstByDate`（`time` 前 10 位字符串二分）→ `MessageList.jumpTo(index)`：渲染窗口切到 `[index-100, index+100]`、`scrollIntoView` 并高亮 1.6s。`jumpTo` 是日期/搜索定位的公共能力。**移动端/桌面端功能一致**：移动端顶栏隐藏 meta 文本、保留日期框（第三栏 `auto` 宽度）
   - 语音点击才加载：fetch → objectURL + LRU 缓存（上限约 16 条），切换会话时 revoke
   - UI 样式迁移自参考 `index.html`（位于上级目录 `XiaomiMiMoProjects/index.html`），微信风 CSS 变量、日期分隔、撤回/系统消息居中样式等直接复用
 
@@ -127,7 +134,7 @@ wechat-chat-viewer/
 - **合并聊天**：同一会话的多个 zip（如分时间段多次导出，归档为 `data/zips/<会话名>/聊天记录_2.zip` 等）合并导入为一个会话——按时间归并消息、语音文件并存（重名加序号）。届时放开「同名会话拒绝导入」的限制（`POST /api/conversations/upload` 409），允许重复上传后合并。注意 `messages[]` 按时间升序的整体约定在合并后仍须成立。
 - **搜索对话内容并定位**：左侧栏顶部搜索框，按关键字搜消息内容，结果列表默认 10 条、可「加载更多」，点某条结果跳到对应会话的对应消息并高亮。采用**全局搜索（跨会话）**而非单会话搜索：用户通常不记得内容在哪个会话里，全局搜索同时回答"哪个会话说过"；单会话场景未来可用「仅当前会话」过滤开关覆盖。实现要点：后端 `GET /api/search?q=&limit=10&offset=` 遍历 `data/records` 会话（扩展 scanner 的 JSON 解析缓存，按 mtime 失效），对拍平的可检索文本（正文 + 发送者，小写 `includes` 匹配，不用正则）扫描，返回 `{id, name, index, time, sender, snippet}` 与 total；不引入数据库/搜索引擎——实测 1.4 万条 × 5MB 的会话：解析 ~6ms、拍平 ~9ms、全量扫描 <1ms（开发机；rk3588 NAS 按 3~4 倍折算），**CPU 不是瓶颈，内存才是**：拍平索引约占会话文本大小（50 会话 ≈ 200~250MB），故只缓存拍平索引、丢弃原始对象，并设 LRU 上限（8~16 会话），冷解析逐会话 `setImmediate` 让出事件循环。只索引文本类消息（跳过合并转发 XML 等大块非人读内容），避免垃圾命中。前端输入防抖 300ms、结果浮层展示，定位复用 `jumpTo(index)`。
 
-- **大数据量会话支持（30 万~100 万条，暂不做）**：现有链路按 7MB 会话设计，巨量会话会断在四处——①浏览器全量加载（100 万条 ≈ 500MB，移动端必崩）②scanner 为拿摘要全量 parse 每个会话 ③上传 `readChatName` 全量 parse 只为读 `chat` ④搜索索引数百 MB/会话。实测（NAS 折算）：100 万条 JSON.parse 阻塞 4~6 秒、解析对象+索引 2~3GB（易 OOM），搜索扫描本身仍 <50ms。改造要点（按性价比）：A. 元数据头部读取——导出 JSON 的 `metadata` 在文件头部，读前 64KB 即可（实测 0.06ms），导入时写轻量 sidecar `聊天记录.summary.json`（名称/条数/起止时间/语音数），列表摘要与上传都不再全量 parse；B. 消息接口分页 `GET /messages?offset=&limit=`（messages 升序，offset 即下标），前端窗口映射成页，跳转/搜索定位走同一接口，浏览器内存恒定；C. 100 万级需导入时派生 JSONL 分片（`messages/000001.jsonl` 每片 1 万条，按片随机读，原始 json 保留、派生可重建）；D. 搜索对巨型会话流式扫分片（SSD 顺序读 500MB ≈ 0.5~1s），接受 1~2s 大搜索延迟。30 万条做 A+B 即可，100 万条必须加 C。
+- **大数据量会话支持（30 万~100 万条，暂不做）**：现有链路按 7MB 会话设计，巨量会话会断在四处——①浏览器全量加载（100 万条 ≈ 500MB，移动端必崩）②scanner 为拿摘要全量 parse 每个会话 ③上传 `readChatName` 全量 parse 只为读 `chat` ④搜索索引数百 MB/会话。实测（NAS 折算）：100 万条 JSON.parse 阻塞 4~6 秒、解析对象+索引 2~3GB（易 OOM），搜索扫描本身仍 <50ms。改造要点（按性价比）：A. 元数据头部读取 + 摘要 sidecar——**已实现**（`lib/chatfile.ts` 的 `readMetaHead` + `聊天记录.summary.json`，列表与上传都不再全量 parse）；A′. recent 窗口——**已实现**（`聊天记录.recent.json` 最近 1 万条 + `?full=1` 用户确认全量，解除 ②③ 并把 ① 的首屏压到 ~4MB；`RECENT_WINDOW` 可调）；B. 消息接口分页 `GET /messages?offset=&limit=`（messages 升序，offset 即下标）——仅当"全量查看成为高频操作"或 100 万级时需要，届时替换 `?full=1` 的整包返回，接口可平滑演进（`baseOffset` 语义已预留）；C. 100 万级需导入时派生 JSONL 分片（`messages/000001.jsonl` 每片 1 万条，按片随机读，原始 json 保留、派生可重建）；D. 搜索对巨型会话流式扫分片（SSD 顺序读 500MB ≈ 0.5~1s），接受 1~2s 大搜索延迟。
 
 实现顺序建议：「按日期定位」已完成（`jumpTo(index)` 公共定位能力就绪）；下一步「搜索」（一个后端接口 + 前端浮层），最后按需做大数据量支持。
 
@@ -138,6 +145,7 @@ wechat-chat-viewer/
 3. 大 JSON（7MB+/1.4 万条）分批 DOM 渲染，避免一次性挂载全部节点
 4. 不引入数据库、不引入后端 SSR 框架，保持"扫目录 + 静态服务"的模型
 5. 中文目录名/文件名是常态，URL 编码与解码成对处理
+6. 移动端与桌面端功能一致：新功能两端同时提供、能力不缺位（布局可适配不同，但不允许只做桌面端）；验收时两端都要过
 
 ## 开发命令
 

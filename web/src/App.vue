@@ -4,6 +4,7 @@ import type { ConversationSummary, ChatData } from "./types";
 import {
   fetchConversations,
   fetchMessages,
+  regenerateSummary,
   uploadZip,
 } from "./api";
 import { dayKey, findFirstByDate } from "./utils";
@@ -39,28 +40,69 @@ const meta = computed(() => {
   return parts.join(" · ");
 });
 
-/** 日期定位输入框的可选范围（首条 ~ 末条消息日期） */
+/** 日期定位输入框的可选范围（全量首条 ~ 末条消息日期，来自会话摘要） */
 const dateRange = computed(() => {
-  const msgs = chat.value?.messages || [];
-  if (!msgs.length) return { min: "", max: "" };
-  return {
-    min: dayKey(msgs[0].time || ""),
-    max: dayKey(msgs[msgs.length - 1].time || ""),
-  };
+  const c = active.value;
+  return { min: dayKey(c?.startTime || ""), max: dayKey(c?.endTime || "") };
 });
 
-/** 选日期 → 定位到该日期第一条消息 */
-function onJumpDate(e: Event) {
+/** 估算全量体积（约 400B/条），用于加载确认提示 */
+function estimateMb(total: number): string {
+  return String(Math.max(1, Math.round((total * 400) / 1048576)));
+}
+
+/** 加载全量记录（用户确认后），保持在原位置 */
+async function onLoadFull() {
+  const id = activeId.value;
+  const c = chat.value;
+  if (!id || !c || !c.truncated || busy.value) return;
+  const ok = confirm(
+    `加载全部记录将拉取 ${c.total} 条消息（约 ${estimateMb(c.total)}MB，估算），加载时可能卡顿${window.innerWidth <= 640 ? "，移动端尤其明显" : ""}，是否继续？`
+  );
+  if (!ok) return;
+  busy.value = true;
+  try {
+    // 记住当前位置（全局下标），换入全量后跳回
+    const anchor = c.baseOffset + (messageList.value?.getTopIndex() ?? 0);
+    messageList.value?.holdScroll();
+    chat.value = await fetchMessages(id, true);
+    await messageList.value?.jumpTo(anchor);
+  } catch (err: any) {
+    alert(err?.message || "加载失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+/** 选日期 → 定位到该日期第一条消息（早于已加载窗口时提示全量加载） */
+async function onJumpDate(e: Event) {
   const v = (e.target as HTMLInputElement).value;
   jumpDate.value = v;
-  const msgs = chat.value?.messages;
-  if (!v || !msgs?.length) return;
+  const c = chat.value;
+  if (!v || !c || !c.messages.length) return;
+  if (c.truncated && v < dayKey(c.messages[0].time || "")) {
+    const ok = confirm(
+      `该日期早于已加载的最近 ${c.messages.length} 条，需要加载全部记录（约 ${estimateMb(c.total)}MB，估算）才能跳转，是否继续？`
+    );
+    if (!ok) return;
+    busy.value = true;
+    try {
+      messageList.value?.holdScroll();
+      chat.value = await fetchMessages(activeId.value!, true);
+    } catch (err: any) {
+      alert(err?.message || "加载失败");
+      return;
+    } finally {
+      busy.value = false;
+    }
+  }
+  const msgs = chat.value!.messages;
   const idx = findFirstByDate(msgs, v);
   if (idx >= msgs.length) {
     alert("该日期之后没有消息");
     return;
   }
-  messageList.value?.jumpTo(idx);
+  await messageList.value?.jumpTo(idx);
 }
 
 async function refresh() {
@@ -92,6 +134,22 @@ function onPick(id: string) {
 
 function backToList() {
   inChat.value = false;
+}
+
+/** 手动重新生成某会话的摘要缓存（summary + recent） */
+async function onRegenerateSummary(id: string) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await regenerateSummary(id);
+    await refresh();
+    // 当前打开的会话：重新拉取消息以反映重建后的 recent
+    if (activeId.value === id) await select(id, false);
+  } catch (err: any) {
+    alert(err?.message || "重新生成摘要失败");
+  } finally {
+    busy.value = false;
+  }
 }
 
 function triggerUpload() {
@@ -148,7 +206,9 @@ onMounted(async () => {
       <ConversationList
         :conversations="conversations"
         :active-id="activeId"
+        :busy="busy"
         @select="onPick"
+        @refresh-summary="onRegenerateSummary"
       />
     </aside>
 
@@ -160,7 +220,7 @@ onMounted(async () => {
         </div>
         <div class="title">{{ title }}</div>
         <div class="meta">
-          <span>{{ meta }}</span>
+          <span class="meta-text">{{ meta }}</span>
           <input
             v-if="dateRange.min"
             class="jump-date"
@@ -190,6 +250,10 @@ onMounted(async () => {
         :key="activeId || ''"
         :conv-id="activeId!"
         :messages="chat.messages"
+        :total="chat.total"
+        :base-offset="chat.baseOffset"
+        :truncated="chat.truncated"
+        @load-full="onLoadFull"
       />
     </main>
   </div>

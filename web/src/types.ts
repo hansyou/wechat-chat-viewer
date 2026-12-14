@@ -31,5 +31,11 @@ export interface ChatMessage {
 
 export interface ChatData {
   metadata: Record<string, any>;
+  /** 全量消息条数 */
+  total: number;
+  /** messages[0] 在全量中的下标（截断时 > 0） */
+  baseOffset: number;
+  /** 是否只含最近窗口（需"加载全部记录"才能看更早的） */
+  truncated: boolean;
   messages: ChatMessage[];
 }
